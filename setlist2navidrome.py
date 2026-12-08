@@ -51,6 +51,15 @@ PER_BAND_PLAYLIST = True
 PLAYLIST_NAME = "Live: {band} ({where})"   # {band}, {where}, {mode}
 COMBINED_NAME = "Live setlists ({where})"
 
+# Which release a song is taken from. Uses the MusicBrainz release-type tags
+# Navidrome reads from your files, plus the album name when tags are missing.
+#   RELEASE_PREFERENCE - best first; the song comes from the best type you own it on
+#   ALBUMS_ONLY        - True = studio albums only; skip songs that aren't on one
+#   EXCLUDE_TYPES      - never used, even as a fallback
+RELEASE_PREFERENCE = ["album", "compilation", "ep", "single"]
+ALBUMS_ONLY = False
+EXCLUDE_TYPES = {"live", "bootleg", "demo", "remix", "dj-mix"}
+
 MATCH_THRESHOLD = 0.85    # fuzzy title match ratio (0-1)
 DRY_RUN = False           # True = print what would happen, change nothing
 # ================================================================
@@ -199,23 +208,96 @@ def nd(endpoint, params=None):
     return resp
 
 
+LIVE_RE = re.compile(r"\blive (at|in|from|on)\b|[(\[]live\b|\blive\s*[)\]]|\blive\s*$|"
+                     r"\bunplugged\b|\bin concert\b|\bon stage\b", re.I)
+BOOTLEG_RE = re.compile(r"\bbootleg|\bsoundboard\b|\baudience (recording|tape)\b|"
+                        r"\b(fm|radio) broadcast\b|\bpeel sessions?\b", re.I)
+DEMO_RE = re.compile(r"\bdemos?\b|\brough mix\b", re.I)
+EP_RE = re.compile(r"\bE\.?P\.?\b")                     # case-sensitive: "EP"
+SINGLE_RE = re.compile(r"\bsingle\b|\bcd ?single\b|\b(7|12)[\"”]", re.I)
+_album_types = {}
+
+
+def name_types(name):
+    t = set()
+    if LIVE_RE.search(name):
+        t.add("live")
+    if BOOTLEG_RE.search(name):
+        t.add("bootleg")
+    if DEMO_RE.search(name):
+        t.add("demo")
+    return t
+
+
+def album_types(album_id, album_name):
+    """Release types for an album, e.g. {'album'}, {'album', 'live'}, {'ep'}."""
+    if album_id in _album_types:
+        return _album_types[album_id]
+    types = set()
+    try:
+        a = nd("getAlbum", [("id", album_id)])["album"]
+        types = {t.lower() for t in (a.get("releaseTypes") or []) if t}
+        if a.get("isCompilation"):
+            types.add("compilation")
+    except Exception:
+        pass
+    # Tags never mark bootlegs, and are often missing: fall back to the album name
+    types |= name_types(album_name)
+    if not types & {"ep", "single", "broadcast", "other"} and types <= {"album", "compilation"}:
+        if EP_RE.search(album_name):
+            types = (types - {"album"}) | {"ep"}
+        elif SINGLE_RE.search(album_name):
+            types = (types - {"album"}) | {"single"}
+        elif not types & {"album"}:
+            types.add("album")              # untagged and nothing says otherwise
+    _album_types[album_id] = types
+    return types
+
+
+def release_rank(song):
+    """(rank, label) - lower rank is better; rank None = not allowed."""
+    types = album_types(song.get("albumId"), song.get("album", ""))
+    types |= name_types(song.get("title", ""))           # e.g. "Song (Live)" bonus track
+    label = "/".join(sorted(types)) or "unknown"
+    if types & EXCLUDE_TYPES:
+        return None, label
+    if "compilation" in types and "compilation" in RELEASE_PREFERENCE:
+        rank = RELEASE_PREFERENCE.index("compilation")
+    else:
+        rank = min((RELEASE_PREFERENCE.index(t) for t in types if t in RELEASE_PREFERENCE),
+                   default=len(RELEASE_PREFERENCE))       # unknown types go last
+    if ALBUMS_ONLY and rank != 0:
+        return None, label
+    return rank, label
+
+
 def find_track(title, artist):
+    """Best matching track as (song, release_label), or (None, reason)."""
     resp = nd("search3", [("query", title), ("songCount", 50),
                           ("artistCount", 0), ("albumCount", 0)])
     songs = resp.get("searchResult3", {}).get("song", [])
     nt, na = norm(title), norm(artist)
-    best, best_score = None, 0.0
+    candidates = []
     for s in songs:
         sa = norm(s.get("artist", "")) + " " + norm(s.get("albumArtist", "") or "")
         if na not in sa and SequenceMatcher(None, na, norm(s.get("artist", ""))).ratio() < 0.8:
             continue
         score = SequenceMatcher(None, nt, norm(s.get("title", ""))).ratio()
-        # prefer studio versions over "live" tracks when scores tie
-        if "live" in s.get("title", "").lower() or "live" in s.get("album", "").lower():
-            score -= 0.01
-        if score > best_score:
-            best, best_score = s, score
-    return best if best_score >= MATCH_THRESHOLD else None
+        if score >= MATCH_THRESHOLD:
+            candidates.append((score, s))
+    if not candidates:
+        return None, "not in library"
+    best, rejected = None, set()
+    for score, s in candidates:
+        rank, label = release_rank(s)
+        if rank is None:
+            rejected.add(label)
+        elif best is None or (rank, -score) < best[0]:
+            best = ((rank, -score), s, label)
+    if best is None:
+        why = "not on a studio album" if ALBUMS_ONLY else "only on excluded releases"
+        return None, f"{why}; found on: {', '.join(sorted(rejected))}"
+    return best[1], best[2]
 
 
 def upsert_playlist(name, song_ids):
@@ -261,15 +343,17 @@ def main():
 
         ids, missed = [], []
         for title, cover_artist in build_song_list(setlists):
-            track = find_track(title, cover_artist or canonical)
+            track, info = find_track(title, cover_artist or canonical)
             if not track and cover_artist:              # maybe the band recorded the cover
-                track = find_track(title, canonical)
+                track, info2 = find_track(title, canonical)
+                if track or info == "not in library":
+                    info = info2
             if track:
                 ids.append(track["id"])
-                print(f"    + {title}  ->  {track['artist']} / {track.get('album')}")
+                print(f"    + {title}  ->  {track['artist']} / {track.get('album')}  [{info}]")
             else:
                 missed.append(title)
-                print(f"    - {title}  (not in library)")
+                print(f"    - {title}  ({info})")
 
         print(f"  Matched {len(ids)}/{len(ids) + len(missed)}")
         if PER_BAND_PLAYLIST:
