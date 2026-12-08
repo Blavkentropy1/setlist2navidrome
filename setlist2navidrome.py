@@ -26,7 +26,7 @@ from collections import Counter
 from difflib import SequenceMatcher
 
 # ============================ CONFIG ============================
-BANDS = ["Sisters of Mercy"]
+BANDS = ["Heilung"]
 
 CITY = "Melbourne"        # "" = any city
 COUNTRY_CODE = "AU"       # ISO code; stops "Melbourne" matching Melbourne, Florida. "" = any
@@ -50,6 +50,7 @@ SKIP_TAPE = True          # skip intro tapes / walk-on music
 PER_BAND_PLAYLIST = True
 PLAYLIST_NAME = "Live: {band} ({where})"   # {band}, {where}, {mode}
 COMBINED_NAME = "Live setlists ({where})"
+ADD_DESCRIPTION = True    # put the venue(s) and date(s) in the playlist description
 
 # Which release a song is taken from. Uses the MusicBrainz release-type tags
 # Navidrome reads from your files, plus the album name when tags are missing.
@@ -164,6 +165,31 @@ def songs_from_setlist(sl):
 def describe(sl):
     v = sl.get("venue", {})
     return f'{sl.get("eventDate")}  {v.get("name")}, {v.get("city", {}).get("name")}'
+
+
+def fmt_date(d):
+    """setlist.fm 'dd-MM-yyyy' -> '14 Mar 2024'."""
+    try:
+        return time.strftime("%-d %b %Y", time.strptime(d, "%d-%m-%Y"))
+    except (TypeError, ValueError):
+        return d or "unknown date"
+
+
+def show_label(sl):
+    v = sl.get("venue", {})
+    place = ", ".join(x for x in [v.get("name"), v.get("city", {}).get("name")] if x)
+    return f"{place} ({fmt_date(sl.get('eventDate'))})"
+
+
+def playlist_description(band, setlists):
+    """Venue(s) and date(s) the playlist was built from."""
+    if MODE == "latest":
+        sl = setlists[0]
+        text = f"{band} live at {show_label(sl)}"
+        return text + (f" - {sl['url']}" if sl.get("url") else "")
+    shows = setlists if MODE == "top" else list(reversed(setlists))
+    what = "Most-played songs" if MODE == "top" else "Setlists"
+    return f"{band}: {what} from {len(shows)} show(s): " + "; ".join(map(show_label, shows))
 
 
 def build_song_list(setlists):
@@ -300,20 +326,30 @@ def find_track(title, artist):
     return best[1], best[2]
 
 
-def upsert_playlist(name, song_ids):
+def upsert_playlist(name, song_ids, description=""):
     existing = nd("getPlaylists").get("playlists", {}).get("playlist", [])
     match = next((p for p in existing if p["name"] == name), None)
     if DRY_RUN:
         print(f"  [dry-run] would {'replace' if match else 'create'} '{name}' "
               f"with {len(song_ids)} tracks")
+        if description:
+            print(f"  [dry-run] description: {description}")
         return
     if match:
         # createPlaylist with playlistId replaces the playlist's contents
         nd("createPlaylist", [("playlistId", match["id"])] + [("songId", i) for i in song_ids])
+        playlist_id = match["id"]
         print(f"  Updated playlist '{name}' ({len(song_ids)} tracks)")
     else:
-        nd("createPlaylist", [("name", name)] + [("songId", i) for i in song_ids])
+        resp = nd("createPlaylist", [("name", name)] + [("songId", i) for i in song_ids])
+        playlist_id = resp.get("playlist", {}).get("id")
+        if not playlist_id:                             # older servers don't return it
+            playlists = nd("getPlaylists").get("playlists", {}).get("playlist", [])
+            playlist_id = next((p["id"] for p in playlists if p["name"] == name), None)
         print(f"  Created playlist '{name}' ({len(song_ids)} tracks)")
+    if description and playlist_id:
+        # The Subsonic API calls the playlist description its "comment"
+        nd("updatePlaylist", [("playlistId", playlist_id), ("comment", description)])
 
 
 # ------------------------------ main ------------------------------
@@ -327,7 +363,7 @@ def main():
                  "(or set NAVIDROME_API_KEY instead of user/pass)")
 
     where = ", ".join(x for x in [VENUE, CITY, str(YEAR) if YEAR else ""] if x) or "anywhere"
-    combined_ids = []
+    combined_ids, combined_desc = [], []
 
     for band in BANDS:
         print(f"\n== {band} ==")
@@ -356,15 +392,19 @@ def main():
                 print(f"    - {title}  ({info})")
 
         print(f"  Matched {len(ids)}/{len(ids) + len(missed)}")
+        desc = playlist_description(canonical, setlists) if ADD_DESCRIPTION else ""
         if PER_BAND_PLAYLIST:
             if ids:
-                upsert_playlist(PLAYLIST_NAME.format(band=canonical, where=where, mode=MODE), ids)
-        else:
+                upsert_playlist(PLAYLIST_NAME.format(band=canonical, where=where, mode=MODE),
+                                ids, desc)
+        elif ids:
             combined_ids.extend(ids)
+            combined_desc.append(desc)
 
     if not PER_BAND_PLAYLIST and combined_ids:
         print()
-        upsert_playlist(COMBINED_NAME.format(where=where, mode=MODE), combined_ids)
+        upsert_playlist(COMBINED_NAME.format(where=where, mode=MODE), combined_ids,
+                        " | ".join(d for d in combined_desc if d))
 
 
 if __name__ == "__main__":
