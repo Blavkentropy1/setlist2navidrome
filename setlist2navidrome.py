@@ -55,11 +55,14 @@ ADD_DESCRIPTION = True    # put the venue(s) and date(s) in the playlist descrip
 # Which release a song is taken from. Uses the MusicBrainz release-type tags
 # Navidrome reads from your files, plus the album name when tags are missing.
 #   RELEASE_PREFERENCE - best first; the song comes from the best type you own it on
-#   ALBUMS_ONLY        - True = studio albums only; skip songs that aren't on one
+#   ALBUMS_ONLY        - True = studio albums only (plus live, if LIVE_FALLBACK)
+#   LIVE_FALLBACK      - True = if a song isn't on any studio release you allow,
+#                        take it from an official live release instead of skipping it
 #   EXCLUDE_TYPES      - never used, even as a fallback
 RELEASE_PREFERENCE = ["album", "compilation", "ep", "single"]
 ALBUMS_ONLY = False
-EXCLUDE_TYPES = {"live", "bootleg", "demo", "remix", "dj-mix"}
+LIVE_FALLBACK = True
+EXCLUDE_TYPES = {"bootleg", "demo", "remix", "dj-mix"}
 
 MATCH_THRESHOLD = 0.85    # fuzzy title match ratio (0-1)
 DRY_RUN = False           # True = print what would happen, change nothing
@@ -287,6 +290,9 @@ def release_rank(song):
     label = "/".join(sorted(types)) or "unknown"
     if types & EXCLUDE_TYPES:
         return None, label
+    if "live" in types:
+        # Last resort: ranked after every studio release, whatever ALBUMS_ONLY says
+        return (len(RELEASE_PREFERENCE) + 1 if LIVE_FALLBACK else None), label
     if "compilation" in types and "compilation" in RELEASE_PREFERENCE:
         rank = RELEASE_PREFERENCE.index("compilation")
     else:
@@ -321,7 +327,9 @@ def find_track(title, artist):
         elif best is None or (rank, -score) < best[0]:
             best = ((rank, -score), s, label)
     if best is None:
-        why = "not on a studio album" if ALBUMS_ONLY else "only on excluded releases"
+        why = ("not on a studio album" if ALBUMS_ONLY else "only on excluded releases") + \
+              (" (LIVE_FALLBACK is off)" if not LIVE_FALLBACK and
+               any("live" in r.split("/") for r in rejected) else "")
         return None, f"{why}; found on: {', '.join(sorted(rejected))}"
     return best[1], best[2]
 
